@@ -22,7 +22,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -294,7 +297,7 @@ class FlowDigestsTest {
                             - { name: a, type: emit, event: voyages.done, with: { b: 1, a: x } }
                   exposes: []
                 """;
-        assertEquals("1:4f4c514c0562f893beb9c3b3bb4b64237aff566191d9d9dfbc1c94f2cd391290",
+        assertEquals("1:35d3cd85cf1a1e7733121a993e61154e5a2a42bc7950294547cf6d8ca1f6ba73",
                 digest(plain));
     }
 
@@ -306,6 +309,40 @@ class FlowDigestsTest {
         assertNotEquals(before, after);
         Files.writeString(folder.resolve("lib.js"), "function score(x) { return 2 * x; }");
         assertNotEquals(after, digest(DOCUMENT));
+    }
+
+    /** A name is unique in its own list of steps only. */
+    @ParameterizedTest
+    @ValueSource(strings = {"eu", "us"})
+    void eachOfTwoScriptsOfTheSameNameShouldChangeTheDigest(String edited) throws Exception {
+        for (String region : List.of("eu", "us")) {
+            Files.createDirectory(folder.resolve(region));
+            Files.writeString(folder.resolve(region).resolve("score.js"), "1");
+        }
+        String scripts = "- name: confirmed\n";
+        for (String region : List.of("us", "eu")) {
+            scripts = "- name: in-" + region + "\n              type: sequence\n"
+                    + "              steps:\n                - name: score\n"
+                    + "                  type: script\n                  language: javascript\n"
+                    + "                  location: \"%1$s/" + region + "\"\n"
+                    + "                  file: score.js\n            " + scripts;
+        }
+        String document = edit("- name: confirmed\n", scripts);
+        String before = digest(document);
+        assertNotNull(before);
+        Files.writeString(folder.resolve(edited).resolve("score.js"), "2");
+        assertNotEquals(before, digest(document));
+    }
+
+    /** A template writes {@code 1.0} and {@code 1} as they are, and a text is no number. */
+    @Test
+    void aNumberWrittenAnotherWayShouldChangeTheDigest() throws Exception {
+        String from = "with: { imo: \"{{imo}}\" }";
+        Set<String> digests = new HashSet<>();
+        for (String version : List.of("1", "1.0", "\"1\"", "\"1.0\"")) {
+            digests.add(digest(edit(from, "with: { imo: \"{{imo}}\", v: " + version + " }")));
+        }
+        assertEquals(4, digests.size());
     }
 
     /** A run would be labelled with what the process read at its start, and run another script. */

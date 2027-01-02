@@ -408,8 +408,28 @@ final class FlowDigests {
         }
         StringBuilder text = new StringBuilder();
         collectText(all, text);
-        return new Content(McpRequestState.digest("part", "", all), text.toString(),
+        return new Content(McpRequestState.digest("part", "", asWritten(all)), text.toString(),
                 read == null ? List.of() : read.again());
+    }
+
+    /**
+     * The tree with each number as its text: the canonical form takes {@code 1} and {@code 1.0}
+     * for the same, but a template writes them as they are.
+     */
+    private static JsonNode asWritten(JsonNode node) {
+        if (node.isObject()) {
+            ObjectNode copy = MAPPER.createObjectNode();
+            node.properties().forEach(entry -> copy.set(entry.getKey(),
+                    asWritten(entry.getValue())));
+            return copy;
+        }
+        if (node.isArray()) {
+            ArrayNode copy = MAPPER.createArrayNode();
+            node.forEach(item -> copy.add(asWritten(item)));
+            return copy;
+        }
+        // Not as a plain text, which would be the same as a text with these digits
+        return node.isNumber() ? MAPPER.createObjectNode().put("number", node.asString()) : node;
     }
 
     private static void collectText(JsonNode node, StringBuilder text) {
@@ -433,10 +453,13 @@ final class FlowDigests {
             }
         }
         Read read = new Read();
+        int index = 0;
         for (OperationStepSpec step : NestedSteps.all(flow.getSteps())) {
+            // Two steps may have the same name, in two lists
+            String key = index++ + " ";
             if (step instanceof OperationStepScriptSpec script) {
                 // The control port can change the defaults while the process runs
-                read.again("settings of " + script.getName(), () -> location(script) + "\n"
+                read.again("settings of " + key, () -> location(script) + "\n"
                         + orDefault(script.getLanguage(),
                                 ScriptingManagementSpec::getDefaultLanguage));
                 List<String> files = new ArrayList<>();
@@ -445,7 +468,7 @@ final class FlowDigests {
                     files.addAll(script.getDependencies());
                 }
                 for (String file : files) {
-                    read.again("script " + script.getName() + " " + file,
+                    read.again("script " + key + file,
                             () -> script(location(script), file));
                 }
             }
