@@ -422,6 +422,12 @@ public final class EventsRuntime {
                 deadLettered, limit, awaitSteps);
         runtime.sourceTypes = Map.copyOf(sourceTypes);
         runtime.awaitingFlows = Set.copyOf(awaitingFlows);
+        if (runtime.isDurableLog() && durability.runner() != null) {
+            // Without a durable store, no other version finds the runs of this one
+            FlowDigests digests = new FlowDigests(capability, spec);
+            triggers.values().stream().flatMap(List::stream).distinct().forEach(
+                    trigger -> trigger.useFlowDigest(digests.of(trigger.ref())));
+        }
         try {
             runtime.buildWebhooks(capability, withWebhooks, exposed, exposeAddress, limit);
             runtime.buildCheckSources(capability, durability, checked, scheduled, limit);

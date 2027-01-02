@@ -651,7 +651,181 @@ class RunsAcrossRedeployTest {
         assertEquals(List.of("v1 e1", "v1 e1"), ran);
     }
 
+    // A flow that the new version left as it was
+
+    @ParameterizedTest
+    @EnumSource(Mode.class)
+    void aRunCutShortShouldGoOnWhenItsFlowDidNotChange(Mode mode) throws Exception {
+        Stores stores = open(mode);
+        ExecutionId id = stranded(new Replica(stores, "v1", same(flow(false))), "e1");
+
+        Replica next = new Replica(stores, "v2", same(flow(false)));
+        assertEquals(1, next.executions.resume());
+
+        await(() -> next.status(id) == ExecutionStatus.COMPLETED, "the run goes on");
+        assertEquals(List.of("v2 e1"), ran);
+        assertEquals(List.of(), next.letters.list(10));
+        assertFalse(next.executions.isRunning(REF));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Mode.class)
+    void anEventShouldWakeAParkedRunWhoseFlowDidNotChange(Mode mode) throws Exception {
+        Stores stores = open(mode);
+        ExecutionId id = parked(new Replica(stores, "v1", same(flow(true))), "e1");
+        Replica next = new Replica(stores, "v2", same(flow(true)));
+        next.executions.resume();
+        assertEquals(ExecutionStatus.SUSPENDED, next.status(id));
+
+        arrive(next, id);
+        assertTrue(next.executions.wake(id));
+
+        await(() -> next.status(id) == ExecutionStatus.COMPLETED, "the run goes on");
+        assertEquals(List.of("v1 e1", "v2 e1"), ran);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Mode.class)
+    void aRunWokenByNoOneShouldGoOnAtTheStartWhenItsFlowDidNotChange(Mode mode)
+            throws Exception {
+        Stores stores = open(mode);
+        Replica old = new Replica(stores, "v1", same(flow(true)));
+        ExecutionId id = parked(old, "e1");
+        arrive(old, id);
+
+        Replica next = new Replica(stores, "v2", same(flow(true)));
+        assertEquals(1, next.executions.resume());
+        await(() -> next.status(id) == ExecutionStatus.COMPLETED, "the run goes on");
+    }
+
+    @Test
+    void runsOfAFlowThatDidNotChangeShouldGoOnHoweverManyOthersDoNot() throws Exception {
+        Stores stores = shared();
+        Replica changed = new Replica(stores, "v0", flow(false));
+        for (int i = 0; i <= OtherVersionRuns.PAGE; i++) {
+            stranded(changed, "c" + i);
+        }
+        Replica old = new Replica(stores, "v1", same(flow(true)));
+        ExecutionId cut = stranded(old, "e1");
+        ExecutionId woken = parked(old, "e2");
+        arrive(old, woken);
+
+        Replica next = new Replica(stores, "v2", same(flow(false)));
+        assertEquals(2, next.executions.resume());
+        await(() -> next.status(cut) == ExecutionStatus.COMPLETED
+                && next.status(woken) == ExecutionStatus.COMPLETED, "the runs go on");
+        assertEquals(List.of(), next.letters.list(10));
+    }
+
+    @Test
+    void versionsSideBySideShouldNotFailTheRunsOfAFlowTheyShare() throws Exception {
+        Stores stores = shared();
+        Replica old = new Replica(stores, "v1", same(flow(true)));
+        Replica next = new Replica(stores, "v2", same(flow(true)));
+        ExecutionId first = parked(old, "e1");
+        ExecutionId second = parked(next, "e2");
+
+        for (int i = 0; i < 3; i++) {
+            old.executions.resume();
+            next.executions.resume();
+            clock.pass(OtherVersionRuns.GRACE);
+        }
+        assertEquals(ExecutionStatus.SUSPENDED, next.status(first));
+        assertEquals(ExecutionStatus.SUSPENDED, next.status(second));
+
+        arrive(next, first);
+        arrive(old, second);
+        assertTrue(next.executions.wake(first));
+        assertTrue(old.executions.wake(second));
+        await(() -> next.status(first) == ExecutionStatus.COMPLETED
+                && next.status(second) == ExecutionStatus.COMPLETED, "both go on");
+        assertEquals(List.of(), next.letters.list(10));
+    }
+
+    @Test
+    void aLaneShouldKeepItsOrderAcrossVersionsWhenItsFlowDidNotChange() throws Exception {
+        Stores stores = shared();
+        Replica old = new Replica(stores, "v1", same(ordered()));
+        Replica next = new Replica(stores, "v2", same(ordered()));
+        stranded(old, "e1");
+        stranded(next, "e2");
+        stranded(old, "e3");
+        ExecutionId last = stranded(next, "e4");
+
+        assertEquals(4, next.executions.resume());
+        await(() -> next.status(last) == ExecutionStatus.COMPLETED, "the lane is done");
+        assertEquals(List.of("v2 e1", "v2 e2", "v2 e3", "v2 e4"), ran);
+    }
+
+    @Test
+    void aLaneShouldStopAtTheRunWhoseFlowChanged() throws Exception {
+        Stores stores = shared();
+        Replica old = new Replica(stores, "v1", same(ordered()));
+        Replica next = new Replica(stores, "v2", same(ordered()));
+        ExecutionId first = stranded(old, "e1");
+        ExecutionId changed = stranded(new Replica(stores, "v0", ordered()), "e2");
+        ExecutionId third = stranded(old, "e3");
+
+        assertEquals(1, next.executions.resume());
+        await(() -> next.status(first) == ExecutionStatus.COMPLETED, "the first goes on");
+        next.executions.resume();
+        clock.pass(OtherVersionRuns.GRACE);
+        assertEquals(1, next.executions.resume());
+        assertEquals(ExecutionStatus.FAILED, next.status(changed));
+        await(() -> next.status(third) == ExecutionStatus.COMPLETED, "the third goes on");
+        assertEquals(List.of("v2 e1", "v2 e3"), ran);
+        assertEquals(1, next.letters.list(10).size());
+    }
+
+    @Test
+    void aLongLaneShouldGoOnWhenItsFlowDidNotChange() throws Exception {
+        Stores stores = shared();
+        Replica old = new Replica(stores, "v1", same(ordered()));
+        List<String> expected = new ArrayList<>();
+        ExecutionId last = null;
+        for (int i = 0; i <= TriggeredExecutions.LANE_SCAN * 2; i++) {
+            last = stranded(old, "e" + i);
+            expected.add("v2 e" + i);
+        }
+        ExecutionId end = last;
+        Replica next = new Replica(stores, "v2", same(ordered()));
+        await(() -> {
+            next.executions.resume();
+            return next.status(end) == ExecutionStatus.COMPLETED;
+        }, "the lane is done");
+        assertEquals(expected, ran);
+    }
+
+    @Test
+    void aRunWithAnotherFlowDigestOrNoneShouldFailAsBefore() throws Exception {
+        Stores stores = open(Mode.LOCAL);
+        ExecutionId without = stranded(new Replica(stores, "v0", flow(false)), "e1");
+        ExecutionId another = stranded(new Replica(stores, "v1", digest(flow(false), "1:b")),
+                "e2");
+
+        Replica next = new Replica(stores, "v2", same(flow(false)));
+        next.executions.resume();
+        assertEquals(ExecutionStatus.FAILED, next.status(without));
+        assertEquals(ExecutionStatus.FAILED, next.status(another));
+
+        // Nor does a version that cannot tell go on with one that could
+        ExecutionId labelled = stranded(next, "e3");
+        Replica unsure = new Replica(stores, "v3", flow(false));
+        unsure.executions.resume();
+        assertEquals(ExecutionStatus.FAILED, unsure.status(labelled));
+        assertEquals(List.of(), ran);
+    }
+
     // What the tests run
+
+    private static FlowTrigger same(FlowTrigger trigger) {
+        return digest(trigger, "1:a");
+    }
+
+    private static FlowTrigger digest(FlowTrigger trigger, String digest) {
+        Mockito.when(trigger.flowDigest()).thenReturn(digest);
+        return trigger;
+    }
 
     /** A replica, or the only process, of one version of the capability. */
     private final class Replica {

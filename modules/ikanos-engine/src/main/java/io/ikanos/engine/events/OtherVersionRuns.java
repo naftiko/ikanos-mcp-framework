@@ -26,6 +26,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -39,11 +40,12 @@ import io.ikanos.durable.store.UnleasedQuery;
 import tools.jackson.databind.JsonNode;
 
 /**
- * The unfinished runs another version of the capability started (#1629), which this one cannot
- * go on with: their steps may be others now. Left as they are, they would hold their flow's
- * schedule ({@code overlap}) and their lane for good, so they are failed with
- * {@value TriggeredExecutions#SPEC_CHANGED}, each leaving one dead letter to replay
- * ({@link DeadLetters#ofRun}), their open waits ended.
+ * The unfinished runs another version of the capability started (#1629) and this one cannot go
+ * on with: their flow changed, or may have, so their steps may be others now. Those of a flow
+ * that did not change ({@link FlowDigests}) are not among them: this version goes on with them
+ * as with its own. Left as they are, they would hold their flow's schedule ({@code overlap}) and
+ * their lane for good, so they are failed with {@value TriggeredExecutions#SPEC_CHANGED}, each
+ * leaving one dead letter to replay ({@link DeadLetters#ofRun}), their open waits ended.
  *
  * <p>On a store of one process, no other process can run them: they are failed at the start. On
  * a shared store, a rolling deployment has replicas of both versions, so a run is left alone, and
@@ -122,6 +124,7 @@ final class OtherVersionRuns {
     private final Clock clock;
     private final DeadLetters deadLetters;
     private final BooleanSupplier stopping;
+    private final Predicate<ExecutionRecord> unchanged;
     private final List<Watch> watches = List.of(new Watch(ExecutionStatus.RUNNING),
             new Watch(ExecutionStatus.SUSPENDED));
     private final Map<String, Lane> lanes = new HashMap<>();
@@ -131,13 +134,17 @@ final class OtherVersionRuns {
     };
     private volatile boolean failing;
 
-    /** @param stopping whether the process is stopping, which leaves the runs to the next one */
+    /**
+     * @param stopping whether the process is stopping, which leaves the runs to the next one
+     * @param unchanged whether the flow of a run is the same in this version as in its own
+     */
     OtherVersionRuns(JournaledRunner runner, Clock clock, DeadLetters deadLetters,
-            BooleanSupplier stopping) {
+            BooleanSupplier stopping, Predicate<ExecutionRecord> unchanged) {
         this.runner = runner;
         this.clock = clock;
         this.deadLetters = deadLetters;
         this.stopping = stopping;
+        this.unchanged = unchanged;
     }
 
     /** Sets what is told the flow of each run failed. */
@@ -150,9 +157,9 @@ final class OtherVersionRuns {
         this.onEnded = listener;
     }
 
-    /** Whether another version of the capability started a run. */
+    /** Whether another version of the capability started a run, and its flow changed since. */
     boolean isOther(ExecutionRecord run) {
-        return !run.specDigest().equals(runner.specDigest());
+        return !run.specDigest().equals(runner.specDigest()) && !unchanged.test(run);
     }
 
     /**
@@ -178,6 +185,10 @@ final class OtherVersionRuns {
                 for (ExecutionRecord run : page) {
                     if (stopping.getAsBoolean()) {
                         return failed;
+                    }
+                    if (!isOther(run)) {
+                        // Resumed and woken with this version's
+                        continue;
                     }
                     try {
                         if (runner.isShared() ? failWhenDue(watch, run, lanesDue)
@@ -312,10 +323,11 @@ final class OtherVersionRuns {
     }
 
     /**
-     * The oldest runs of a lane up to the first one of this version, when runs of other versions
-     * have held the lane long enough with none running, else none. A lane that moves on without this version is one
-     * that a replica of the other still runs, so its time starts again; one that waits for a run
-     * of this version waits for no other, and its time is not counted.
+     * The oldest runs of a lane up to the first one this version goes on with, when runs of
+     * other versions have held the lane long enough with none running, else none. A lane that
+     * moves on without this version is one that a replica of the other still runs, so its time
+     * starts again; one that waits for a run this version goes on with waits for no other, and
+     * its time is not counted.
      */
     private Deque<ExecutionId> due(String label, Instant now, long turn) {
         List<ExecutionRecord> runs = runner.listLabelled(ExecutionStatus.RUNNING,

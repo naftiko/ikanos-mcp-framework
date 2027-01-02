@@ -39,6 +39,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -86,9 +87,10 @@ import tools.jackson.databind.node.ObjectNode;
  * ({@link KeyGenerations}), as often as it comes back. The flow runs
  * as the execution's one action, on a virtual thread, its steps journaled under it, so a restart
  * ({@link #resume}), or another replica once the lease expired ({@link #takeOverPeriodically}),
- * resumes it from its last journaled step. An execution started by another version of the
- * capability is not run by this one, nor woken: {@link OtherVersionRuns} leaves it to the
- * replicas of its version, if the store has any, then fails it with {@code spec-changed}.</p>
+ * resumes it from its last journaled step. So does another version of the capability, when what
+ * decides how the flow runs did not change ({@link FlowDigests}). It neither runs nor wakes the
+ * other executions of another version: {@link OtherVersionRuns} leaves them to the replicas of
+ * that version, if the store has any, then fails them with {@code spec-changed}.</p>
  *
  * <p>Under {@code none}, nothing is recorded: the keys seen are kept in memory, at most
  * {@value #MAX_KEYS_IN_MEMORY}, and the flow runs at once, unjournaled, so an event is lost when
@@ -108,7 +110,7 @@ import tools.jackson.databind.node.ObjectNode;
  * replica runs it: when no unfinished execution of the lane is leased.
  * A new execution whose lane has another unfinished one that this process does not run is left
  * for that takeover, and a replica that finds an execution of its lane taken over
- * gives up the rest of the lane queued behind it. An execution of another version holds its lane
+ * gives up the rest of the lane queued behind it. An execution of a changed flow holds its lane
  * until a replica of that version ran it or it is failed: those behind it wait, and those before
  * it run here. One race remains, needing a replica that stalls past its lease: it can still run
  * while another took its lane over.</p>
@@ -120,6 +122,12 @@ final class TriggeredExecutions {
 
     /** Label naming, by a digest, the lane an execution of an ordered trigger runs in. */
     static final String LANE = "lane";
+
+    /**
+     * Label naming what decides how an execution of the flow goes ({@link FlowDigests}), when it
+     * can be told: a version of the capability whose flow has the same one goes on with it.
+     */
+    static final String FLOW_DIGEST = "flowDigest";
 
     /** The older executions of its lane a new ordered execution looks at, at most. */
     static final int LANE_SCAN = 64;
@@ -228,7 +236,8 @@ final class TriggeredExecutions {
         this.workers = workers;
         this.lanes = new OrderedLanes(workers);
         this.otherVersions = runner == null ? null
-                : new OtherVersionRuns(runner, clock, deadLetters, draining::get);
+                : new OtherVersionRuns(runner, clock, deadLetters, draining::get,
+                        this::isUnchanged);
         java.util.Arrays.setAll(laneGuards, i -> new Object());
     }
 
@@ -604,8 +613,8 @@ final class TriggeredExecutions {
 
     /**
      * The labels of an execution of {@code trigger}: the flow, the event's source when it keeps
-     * dead letters, so that the store lists the failed ones that are dead letters alone, and the
-     * lane of an ordered trigger.
+     * dead letters, so that the store lists the failed ones that are dead letters alone, the
+     * lane of an ordered trigger, and the digest of the flow, when it has one.
      */
     private Map<String, String> labels(FlowTrigger trigger, EventEnvelope event, String lane) {
         Map<String, String> labels = new LinkedHashMap<>();
@@ -616,7 +625,45 @@ final class TriggeredExecutions {
         if (lane != null) {
             labels.put(LANE, digest(lane));
         }
+        String flow = trigger.flowDigest();
+        if (flow != null) {
+            labels.put(FLOW_DIGEST, flow);
+        }
         return Map.copyOf(labels);
+    }
+
+    /** Whether this version has the flow of an execution as the one that started it had it. */
+    private boolean isUnchanged(ExecutionRecord run) {
+        String started = run.labels().get(FLOW_DIGEST);
+        FlowTrigger trigger = triggers.get(run.labels().get(TRIGGER));
+        return started != null && trigger != null && started.equals(trigger.flowDigest());
+    }
+
+    /**
+     * The unowned executions this version may go on with, oldest first: its own, and those of
+     * other versions whose flow did not change. Each is asked of the store by what it is, so
+     * those of a changed flow, left where they are, never take their place.
+     *
+     * @param narrow what else is asked of them
+     */
+    private List<ExecutionRecord> listRunnable(ExecutionStatus status,
+            UnaryOperator<UnleasedQuery> narrow) {
+        String spec = runner.specDigest();
+        List<ExecutionRecord> runs = new ArrayList<>(runner.listUnowned(narrow.apply(
+                UnleasedQuery.of(status, TRIGGER).ofSpec(spec)), RESUME_LIMIT));
+        if (runner.listUnowned(narrow.apply(UnleasedQuery.of(status, FLOW_DIGEST)
+                .ofOtherSpecs(spec)), 1).isEmpty()) {
+            return runs;
+        }
+        for (FlowTrigger trigger : triggers.values()) {
+            String flow = trigger.flowDigest();
+            if (flow != null) {
+                runs.addAll(runner.listUnowned(narrow.apply(UnleasedQuery.of(status, FLOW_DIGEST)
+                        .labelled(flow).ofOtherSpecs(spec)), RESUME_LIMIT));
+            }
+        }
+        // The oldest of all: each list holds its own
+        return runs.stream().sorted(ExecutionIndex.OLDEST_FIRST).limit(RESUME_LIMIT).toList();
     }
 
     /**
@@ -699,9 +746,8 @@ final class TriggeredExecutions {
             return 0;
         }
         otherVersions.sweep();
-        // This version's alone, so those of another, left where they are, never take their place
-        List<ExecutionRecord> unfinished = runner.listUnowned(UnleasedQuery
-                .of(ExecutionStatus.RUNNING, TRIGGER).ofSpec(runner.specDigest()), RESUME_LIMIT);
+        List<ExecutionRecord> unfinished = listRunnable(ExecutionStatus.RUNNING,
+                UnaryOperator.identity());
         if (runner.isShared()) {
             unfinished = freeLanes(unfinished);
         }
@@ -729,11 +775,11 @@ final class TriggeredExecutions {
     }
 
     /**
-     * Of the unowned executions of this version on a shared store, oldest first, those this
-     * replica may run: an unordered one, or one of a lane that no replica runs, which is when
-     * every unfinished execution of the lane is unowned (of a longer lane, the oldest
+     * Of the unowned executions this version may go on with on a shared store, oldest first,
+     * those this replica may run: an unordered one, or one of a lane that no replica runs, which
+     * is when every unfinished execution of the lane is unowned (of a longer lane, the oldest
      * {@value #LANE_SCAN} and one more looked at: those a replica runs first), up to the lane's
-     * first execution of another version, which has to end before those behind it. A lane one of
+     * first execution of a changed flow, which has to end before those behind it. A lane one of
      * whose executions another replica runs is left to it, with the executions waiting there.
      */
     private List<ExecutionRecord> freeLanes(List<ExecutionRecord> unowned) {
@@ -758,10 +804,24 @@ final class TriggeredExecutions {
         if (!all.stream().allMatch(each -> ids.contains(each.executionId()))) {
             return each -> false;
         }
-        List<ExecutionRecord> others = runner.listUnowned(
-                query.ofOtherSpecs(runner.specDigest()), 1);
-        return each -> others.isEmpty()
-                || ExecutionIndex.OLDEST_FIRST.compare(each, others.get(0)) < 0;
+        ExecutionRecord other = firstOther(query.ofOtherSpecs(runner.specDigest()));
+        return each -> other == null || ExecutionIndex.OLDEST_FIRST.compare(each, other) < 0;
+    }
+
+    /** The oldest of the executions listed whose flow changed, or {@code null}. */
+    private ExecutionRecord firstOther(UnleasedQuery query) {
+        List<ExecutionRecord> page;
+        ExecutionRecord last = null;
+        do {
+            page = runner.listUnowned(query.following(last), LANE_SCAN);
+            for (ExecutionRecord run : page) {
+                if (otherVersions.isOther(run)) {
+                    return run;
+                }
+                last = run;
+            }
+        } while (page.size() == LANE_SCAN);
+        return null;
     }
 
     /**
@@ -954,9 +1014,9 @@ final class TriggeredExecutions {
     /**
      * Wakes a parked execution once something arrived for its steps: runs it again, on this
      * replica, unless it is not parked (still being parked, which then sees what arrived, or
-     * already woken). One of another version stays parked, with what arrived, for a replica of
-     * that version ({@link #wakeArrived}); on a store of one process, where none can come, it is
-     * failed.
+     * already woken). One of another version, whose flow changed, stays parked, with what
+     * arrived, for a replica of that version ({@link #wakeArrived}); on a store of one process,
+     * where none can come, it is failed.
      *
      * @return whether it was woken here
      */
@@ -989,13 +1049,13 @@ final class TriggeredExecutions {
     }
 
     /**
-     * Wakes the parked executions of this version something arrived for that were not woken, as
-     * when a replica of another version delivered it, or a process
-     * stopped between delivering an event to a wait and waking its execution. A wait marks the
-     * flow's execution before it delivers to its steps (AwaitedEvents#resolve), so the parked
+     * Wakes the parked executions this version may go on with and something arrived for that
+     * were not woken, as when a replica of another version delivered it, or a process stopped
+     * between delivering an event to a wait and waking its execution. A wait marks the flow's
+     * execution before it delivers to its steps (AwaitedEvents#resolve), so the parked
      * executions with an update are those: a store that sees its inbox from its index filters
-     * them before the limit, however many others are parked; another lists them all and each
-     * is checked here.
+     * them before the limit, however many others are parked; another lists them all and each is
+     * checked here.
      *
      * @return the number woken
      */
@@ -1004,9 +1064,8 @@ final class TriggeredExecutions {
             return 0;
         }
         int woken = 0;
-        for (ExecutionRecord parked : runner.listUnowned(UnleasedQuery
-                .of(ExecutionStatus.SUSPENDED, TRIGGER).ofSpec(runner.specDigest())
-                .havingUpdates(), RESUME_LIMIT)) {
+        for (ExecutionRecord parked : listRunnable(ExecutionStatus.SUSPENDED,
+                UnleasedQuery::havingUpdates)) {
             if (runner.hasPendingUpdates(parked.executionId()) && wake(parked.executionId())) {
                 woken++;
             }

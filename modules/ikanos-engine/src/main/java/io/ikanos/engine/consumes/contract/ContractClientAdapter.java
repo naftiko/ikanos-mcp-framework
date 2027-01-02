@@ -109,7 +109,11 @@ public abstract class ContractClientAdapter extends ClientAdapter {
 
     /** @return {@code consumes type <type> '<namespace>'}, for messages */
     protected String where() {
-        return "consumes type " + getSpec().getType() + " '" + getNamespace() + "'";
+        return where(getContractSpec());
+    }
+
+    private static String where(ContractClientSpec spec) {
+        return "consumes type " + spec.getType() + " '" + spec.getNamespace() + "'";
     }
 
     /** @return the capability's bindings, never {@code null} */
@@ -191,10 +195,16 @@ public abstract class ContractClientAdapter extends ClientAdapter {
      * @throws IllegalArgumentException for a path that is empty, remote, or leaves the directory
      */
     protected Path contractPath(String field, String path) {
+        return contractPath(getCapability(), getContractSpec(), field, path);
+    }
+
+    private static Path contractPath(Capability capability, ContractClientSpec spec,
+            String field, String path) {
         if (path == null || path.isBlank()) {
-            throw new IllegalArgumentException(where() + " requires " + field);
+            throw new IllegalArgumentException(where(spec) + " requires " + field);
         }
-        String value = resolve(field, path);
+        String value = resolveFromBindings(spec.getNamespace(), field, path,
+                capability != null ? capability.getBindings() : null);
         if (value.regionMatches(true, 0, "file:", 0, 5)) {
             // file:///./contracts/x.binpb is relative, as in binds; file:///abs/x.binpb is not
             value = value.substring(5).replaceFirst("^//", "");
@@ -202,14 +212,13 @@ public abstract class ContractClientAdapter extends ClientAdapter {
                 value = value.substring(1);
             }
         } else if (value.matches("^[A-Za-z][A-Za-z0-9+.-]*://.*")) {
-            throw new IllegalArgumentException(where() + " " + field
+            throw new IllegalArgumentException(where(spec) + " " + field
                     + " must be a local file: contracts are never fetched");
         }
-        Capability capability = getCapability();
         Path dir = capability != null ? capability.getCapabilityDir() : null;
         Path base = (dir != null ? dir : Path.of("")).toAbsolutePath().normalize();
         // Shared with the oas adapter's document and its $refs (ContractFiles)
-        return ContractFiles.contained(base, base, value, where() + " " + field);
+        return ContractFiles.contained(base, base, value, where(spec) + " " + field);
     }
 
     /**
@@ -217,7 +226,20 @@ public abstract class ContractClientAdapter extends ClientAdapter {
      * ({@link #contractPath}), refused when larger than {@link #MAX_CONTRACT_BYTES}.
      */
     protected byte[] readContract(String field, String path) {
-        return ContractFiles.read(contractPath(field, path), where() + " " + field);
+        return readContract(getCapability(), getContractSpec(), field, path);
+    }
+
+    /**
+     * Reads a contract file as the adapter of {@code spec} does, without one: for what has to
+     * know a contract before the adapters are built.
+     *
+     * @param capability the capability, its bindings resolved; may be {@code null}
+     * @throws IllegalArgumentException for a path refused or a file that cannot be read
+     */
+    public static byte[] readContract(Capability capability, ContractClientSpec spec,
+            String field, String path) {
+        return ContractFiles.read(contractPath(capability, spec, field, path),
+                where(spec) + " " + field);
     }
 
     /**
