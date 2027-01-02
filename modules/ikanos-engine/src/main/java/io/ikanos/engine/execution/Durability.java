@@ -106,7 +106,8 @@ public final class Durability implements AutoCloseable {
     /**
      * Resolves the durability declared on the control port, pinning its executions to
      * {@code specDigest}: a restarted process fails an unfinished execution recorded under another
-     * digest rather than replay it into steps that may have changed.
+     * digest rather than replay it into steps that may have changed. A run started by an event
+     * goes on when its flow is known not to have changed.
      *
      * @see #fromSpec(DurabilitySpec)
      */

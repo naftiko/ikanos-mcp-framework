@@ -538,7 +538,7 @@ public class Capability {
      * share it; state sealed for clients is bound to it, so a replica running another version
      * rejects it rather than replaying answers into changed steps. Durable executions are pinned
      * to it too: after a restart, an unfinished execution recorded under another digest fails
-     * instead of resuming.
+     * instead of resuming, unless it is a run started by an event whose flow did not change.
      */
     public String getSpecDigest() {
         return specDigest.get();

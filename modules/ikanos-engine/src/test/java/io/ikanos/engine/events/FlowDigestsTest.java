@@ -238,7 +238,8 @@ class FlowDigestsTest {
                     + "A ship was forgotten\\n          outputParameters: { ship",
             "an adapter it does not call | https://spare.example | https://spare2.example",
             "a bind it does not use | SPARE_VAR | SPARE_2",
-            "a tool | description: Forgets a ship\\n          ref | description: Gone\\n          ref",
+            "a tool | description: Forgets a ship\\n          ref | "
+                    + "description: Gone\\n          ref",
             "the port of the control adapter | port: 9090 | port: 9095",
             "the durability | mode: local | mode: distributed"})
     void anEditOfSomethingElseShouldNotChangeTheDigest(String what, String from, String to)
@@ -280,7 +281,8 @@ class FlowDigestsTest {
                             - { name: a, type: emit, event: voyages.done, with: { b: 1, a: x } }
                   exposes: []
                 """;
-        assertEquals("1:4f4c514c0562f893beb9c3b3bb4b64237aff566191d9d9dfbc1c94f2cd391290", digest(plain));
+        assertEquals("1:4f4c514c0562f893beb9c3b3bb4b64237aff566191d9d9dfbc1c94f2cd391290",
+                digest(plain));
     }
 
     @Test
@@ -291,6 +293,20 @@ class FlowDigestsTest {
         assertNotEquals(before, after);
         Files.writeString(folder.resolve("lib.js"), "function score(x) { return 2 * x; }");
         assertNotEquals(after, digest(DOCUMENT));
+    }
+
+    /** A run would be labelled with what the process read at its start, and run another script. */
+    @Test
+    void aScriptEditedSinceTheStartShouldLeaveNoDigest() throws Exception {
+        Supplier<String> digest = digests(read(DOCUMENT)).of(REF);
+        String before = digest.get();
+        assertNotNull(before);
+        Files.writeString(folder.resolve("lib.js"), "function score(x) { return 2 * x; }");
+        assertNull(digest.get());
+        Files.delete(folder.resolve("lib.js"));
+        assertNull(digest.get());
+        writeScripts();
+        assertEquals(before, digest.get());
     }
 
     @Test
