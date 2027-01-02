@@ -18,6 +18,7 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -30,7 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -86,8 +87,9 @@ import tools.jackson.databind.node.ObjectNode;
  *   <li>Of the flows, event contracts, consumed adapters and binds, it takes those the flow
  *       reaches, whole: one whose name appears anywhere in the text of what is taken already.</li>
  *   <li>The content of the files read beside the document is in it: scripts and their
- *       dependencies, schemas and contracts. While a script or a schema, which each run reads
- *       again, is not what it was at the start, there is no digest.</li>
+ *       dependencies, schemas and contracts. Each run reads the scripts and the schemas again,
+ *       and the default location and language of scripts, which the control port can change:
+ *       while one is not what it was at the start, there is no digest.</li>
  *   <li>When it cannot tell, such as for a file that cannot be read, there is no digest, and a
  *       run of another version counts as one of a changed flow.</li>
  * </ul>
@@ -110,6 +112,9 @@ final class FlowDigests {
     private static final ObjectMapper MAPPER = IkanosMappers.json();
     private static final String DESCRIPTION = "description";
 
+    /** How long the files a flow reads are not read again to compare the runs of others. */
+    private static final Duration COMPARED_FOR = Duration.ofSeconds(1);
+
     /** Why the digest of a flow cannot tell what its runs depend on. */
     private static final class Unknown extends RuntimeException {
         private static final long serialVersionUID = 1L;
@@ -119,46 +124,87 @@ final class FlowDigests {
         }
     }
 
+    /** The digest of a flow, as its runs are labelled with it and as they are compared. */
+    interface FlowDigest {
+
+        /** One that cannot be told. */
+        FlowDigest NONE = new FlowDigest() {
+            @Override
+            public String forNewRun() {
+                return null;
+            }
+
+            @Override
+            public String forOtherRuns() {
+                return null;
+            }
+        };
+
+        /**
+         * The digest a run that starts now is labelled with, or {@code null} when the run may
+         * not go as the digest says: what it reads again is not surely what it was at the start.
+         */
+        String forNewRun();
+
+        /**
+         * The digest that the runs of other versions are compared with, or {@code null} once
+         * what they would read here is not what it was at the start. A file that cannot be read
+         * right now is no change: as for a run of this version, the step that needs it fails.
+         */
+        String forOtherRuns();
+    }
+
     /**
-     * What is read beside the document: the digests of the files, and what tells whether those
-     * that are read again at each run are still the same.
+     * What is read beside the document: its digests, and what gives those of them that each run
+     * reads again.
      */
-    private record Read(ObjectNode digests, List<BooleanSupplier> unchanged) {
+    private record Read(ObjectNode digests, List<Again> again) {
         Read() {
             this(MAPPER.createObjectNode(), new ArrayList<>());
         }
 
-        void readAgain(String name, Supplier<String> file) {
-            String digest = file.get();
+        void again(String name, Supplier<String> value) {
+            String digest = value.get();
             digests.put(name, digest);
-            unchanged.add(() -> {
-                try {
-                    return digest.equals(file.get());
-                } catch (Unknown e) {
-                    return false;
-                }
-            });
+            again.add(new Again(digest, value));
+        }
+    }
+
+    /** Something each run reads again, and what it was at the start. */
+    private record Again(String start, Supplier<String> value) {
+
+        /** @param unreadable what to answer when it cannot be read */
+        boolean isSame(boolean unreadable) {
+            try {
+                return start.equals(value.get());
+            } catch (Unknown e) {
+                return unreadable;
+            }
         }
     }
 
     /** What a part holds, read once. */
-    private record Content(String digest, String text, List<BooleanSupplier> unchanged) {
+    private record Content(String digest, String text, List<Again> again) {
     }
 
-    /** The digest of a flow, while there is one; why there is none any more is logged once. */
-    private final class Digest implements Supplier<String> {
+    /** The digest of a flow that could be told at the start. */
+    private final class Known implements FlowDigest {
         private final String ref;
         private final String value;
         private final Set<String> steps = new LinkedHashSet<>();
-        private final List<BooleanSupplier> unchanged = new ArrayList<>();
+        private final List<Again> again = new ArrayList<>();
         private final AtomicBoolean told = new AtomicBoolean();
+        /** When {@link #forOtherRuns} last read the files, and what it found. */
+        private long comparedAt;
+        private boolean same;
+        private boolean compared;
 
-        Digest(String ref, List<Part> parts) {
+        Known(String ref, List<Part> parts) {
             this.ref = ref;
             ArrayNode digests = MAPPER.createArrayNode();
             for (Part part : parts) {
                 digests.add(part.label + " " + part.content().digest());
-                unchanged.addAll(part.content().unchanged());
+                again.addAll(part.content().again());
                 if (part.flow != null) {
                     NestedSteps.all(part.flow.getSteps()).stream().map(OperationStepSpec::getName)
                             .filter(name -> name != null).forEach(steps::add);
@@ -168,20 +214,31 @@ final class FlowDigests {
         }
 
         @Override
-        public String get() {
-            StepHandlerRegistry handlers = capability.getStepHandlerRegistry();
-            if (handlers != null && steps.stream().anyMatch(handlers::has)) {
-                return none("a handler replaces one of its steps");
-            }
-            if (!unchanged.stream().allMatch(BooleanSupplier::getAsBoolean)) {
-                return none("a script or a schema it reads was edited since the start");
-            }
-            return value;
+        public String forNewRun() {
+            return answer(again.stream().allMatch(each -> each.isSame(false)));
         }
 
-        private String none(String why) {
+        @Override
+        public synchronized String forOtherRuns() {
+            // A sweep asks for each of its runs, which may be many
+            if (!compared || System.nanoTime() - comparedAt > COMPARED_FOR.toNanos()) {
+                same = again.stream().allMatch(each -> each.isSame(true));
+                comparedAt = System.nanoTime();
+                compared = true;
+            }
+            return answer(same);
+        }
+
+        private String answer(boolean unchanged) {
+            StepHandlerRegistry handlers = capability.getStepHandlerRegistry();
+            boolean handled = handlers != null && steps.stream().anyMatch(handlers::has);
+            if (!handled && unchanged) {
+                return value;
+            }
             if (!told.getAndSet(true)) {
-                tell(ref, why);
+                tell(ref, handled ? "a handler replaces one of its steps"
+                        : "a script or a schema it reads, or the default location or language of"
+                                + " its scripts, changed since the start or cannot be read");
             }
             return null;
         }
@@ -231,7 +288,6 @@ final class FlowDigests {
     }
 
     private final Capability capability;
-    private final ScriptingManagementSpec scripting;
     private final List<Part> parts = new ArrayList<>();
     /** What every flow depends on: the document without what is a part, or left out. */
     private final Part common;
@@ -242,7 +298,6 @@ final class FlowDigests {
      */
     FlowDigests(Capability capability, IkanosSpec spec) {
         this.capability = capability;
-        this.scripting = capability.getScriptingSpec();
         this.common = new Part("document", List.of(), null, null,
                 () -> content(common(spec), null));
         for (AggregateSpec aggregate : spec.getCapability().getAggregates().values()) {
@@ -282,21 +337,17 @@ final class FlowDigests {
     /**
      * The digest of the flow {@code ref}, computed now, so that it covers the files this process
      * read at its start.
-     *
-     * @return gives the digest, or {@code null} while there is none: what the flow depends on
-     *         cannot be told, a {@code StepHandler} replaces one of its steps, or a file it reads
-     *         at each run was edited since the start
      */
-    Supplier<String> of(String ref) {
+    FlowDigest of(String ref) {
         try {
             if (parts.stream().noneMatch(part -> part.flow != null && part.names.contains(ref))) {
                 throw new Unknown("no such flow");
             }
-            return new Digest(ref, taken(ref));
+            return new Known(ref, taken(ref));
         } catch (RuntimeException e) {
             tell(ref, e instanceof Unknown ? e.getMessage()
                     : "its document cannot be read (" + e.getClass().getSimpleName() + ")");
-            return () -> null;
+            return FlowDigest.NONE;
         }
     }
 
@@ -356,7 +407,7 @@ final class FlowDigests {
         StringBuilder text = new StringBuilder();
         collectText(all, text);
         return new Content(McpRequestState.digest("part", "", all), text.toString(),
-                read == null ? List.of() : read.unchanged());
+                read == null ? List.of() : read.again());
     }
 
     private static void collectText(JsonNode node, StringBuilder text) {
@@ -382,21 +433,32 @@ final class FlowDigests {
         Read read = new Read();
         for (OperationStepSpec step : NestedSteps.all(flow.getSteps())) {
             if (step instanceof OperationStepScriptSpec script) {
-                String own = script.getLocation();
-                String location = (own == null || own.isBlank()) && scripting != null
-                        ? scripting.getDefaultLocation() : own;
+                // The control port can change the defaults while the process runs
+                read.again("settings of " + script.getName(), () -> location(script) + "\n"
+                        + orDefault(script.getLanguage(),
+                                ScriptingManagementSpec::getDefaultLanguage));
                 List<String> files = new ArrayList<>();
                 files.add(script.getFile());
                 if (script.getDependencies() != null) {
                     files.addAll(script.getDependencies());
                 }
                 for (String file : files) {
-                    read.readAgain("script " + location + " " + file,
-                            () -> script(location, file));
+                    read.again("script " + script.getName() + " " + file,
+                            () -> script(location(script), file));
                 }
             }
         }
         return read;
+    }
+
+    private String location(OperationStepScriptSpec script) {
+        return orDefault(script.getLocation(), ScriptingManagementSpec::getDefaultLocation);
+    }
+
+    private String orDefault(String own, Function<ScriptingManagementSpec, String> setting) {
+        ScriptingManagementSpec scripting = capability.getScriptingSpec();
+        return (own == null || own.isBlank()) && scripting != null ? setting.apply(scripting)
+                : own;
     }
 
     private static String script(String location, String file) {
@@ -442,7 +504,7 @@ final class FlowDigests {
                 ConversionFormat format =
                         ConversionFormat.fromDisplay(operation.getOutputRawFormat());
                 if (format == ConversionFormat.PROTOBUF || format == ConversionFormat.AVRO) {
-                    read.readAgain("schema " + name, () -> schema(operation.getOutputSchema()));
+                    read.again("schema " + name, () -> schema(operation.getOutputSchema()));
                 }
             }
         }

@@ -18,7 +18,6 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.Supplier;
 
 import io.ikanos.engine.aggregates.AggregateFlow;
 import io.ikanos.engine.util.Converter;
@@ -51,7 +50,7 @@ final class FlowTrigger {
     private final long evaluationLimit;
     /** How long a schedule keeps the key of a scheduled time, or {@code null} for events. */
     private final Duration scheduleKeyTtl;
-    private volatile Supplier<String> flowDigest = () -> null;
+    private volatile FlowDigests.FlowDigest flowDigest = FlowDigests.FlowDigest.NONE;
 
     FlowTrigger(AggregateFlow flow, FlowTriggerSpec spec, long evaluationLimit) {
         this.flow = Objects.requireNonNull(flow, "flow");
@@ -78,16 +77,21 @@ final class FlowTrigger {
     }
 
     /** Sets what gives the digest of the flow ({@link FlowDigests#of}). */
-    void useFlowDigest(Supplier<String> digest) {
+    void useFlowDigest(FlowDigests.FlowDigest digest) {
         this.flowDigest = digest;
     }
 
-    /**
-     * The digest of what decides how a run of the flow goes, or {@code null} when it cannot be
-     * told: then no run of another version of the capability is known to be one of this flow.
-     */
+    /** The digest a run that starts now is labelled with, or {@code null} when it has none. */
     String flowDigest() {
-        return flowDigest.get();
+        return flowDigest.forNewRun();
+    }
+
+    /**
+     * The digest that the run of another version of the capability must have for this one to go
+     * on with it, or {@code null} when it goes on with none.
+     */
+    String comparedFlowDigest() {
+        return flowDigest.forOtherRuns();
     }
 
     FlowTriggerSpec spec() {

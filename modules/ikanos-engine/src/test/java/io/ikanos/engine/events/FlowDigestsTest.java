@@ -23,7 +23,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
-import java.util.function.Supplier;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -298,15 +297,49 @@ class FlowDigestsTest {
     /** A run would be labelled with what the process read at its start, and run another script. */
     @Test
     void aScriptEditedSinceTheStartShouldLeaveNoDigest() throws Exception {
-        Supplier<String> digest = digests(read(DOCUMENT)).of(REF);
-        String before = digest.get();
+        FlowDigests.FlowDigest digest = digests(read(DOCUMENT)).of(REF);
+        String before = digest.forNewRun();
         assertNotNull(before);
         Files.writeString(folder.resolve("lib.js"), "function score(x) { return 2 * x; }");
-        assertNull(digest.get());
-        Files.delete(folder.resolve("lib.js"));
-        assertNull(digest.get());
+        assertNull(digest.forNewRun());
+        assertNull(digest.forOtherRuns());
         writeScripts();
-        assertEquals(before, digest.get());
+        assertEquals(before, digest.forNewRun());
+    }
+
+    /** It may come back in a moment: a run that waits is not failed for it. */
+    @Test
+    void aScriptThatCannotBeReadAnyMoreShouldLeaveTheRunsOfOthersAlone() throws Exception {
+        FlowDigests.FlowDigest digest = digests(read(DOCUMENT)).of(REF);
+        String before = digest.forNewRun();
+        Files.delete(folder.resolve("lib.js"));
+        assertNull(digest.forNewRun());
+        assertEquals(before, digest.forOtherRuns());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aDefaultOfScriptsChangedOnTheControlPortShouldLeaveNoDigest(boolean location)
+            throws Exception {
+        IkanosSpec spec = read(edit("location: \"%1$s\"", "location: \"\"")
+                .replace("                  language: javascript\n", "")
+                .replace("scripting: { timeout: 1000 }", "scripting: { defaultLocation: \"%1$s\","
+                        + " defaultLanguage: javascript }"));
+        Capability capability = capability(spec);
+        FlowDigests.FlowDigest digest = new FlowDigests(capability, spec).of(REF);
+        assertNotNull(digest.forNewRun());
+
+        if (location) {
+            Path other = Files.createDirectory(folder.resolve("other"));
+            Files.copy(folder.resolve("score.js"), other.resolve("score.js"));
+            Files.copy(folder.resolve("lib.js"), other.resolve("lib.js"));
+            capability.getScriptingSpec().setDefaultLocation(other.toUri().toString());
+        } else {
+            capability.getScriptingSpec().setDefaultLanguage("python");
+        }
+
+        assertNull(digest.forNewRun());
+        assertNull(digest.forOtherRuns());
     }
 
     @Test
@@ -314,7 +347,7 @@ class FlowDigestsTest {
         Files.delete(folder.resolve("lib.js"));
         assertNull(digest(DOCUMENT));
         // Nor does the other flow, which has none, lose its own
-        assertNotNull(digests(read(DOCUMENT)).of("voyages.forget").get());
+        assertNotNull(digests(read(DOCUMENT)).of("voyages.forget").forNewRun());
     }
 
     @ParameterizedTest
@@ -450,7 +483,7 @@ class FlowDigestsTest {
     @Test
     void anAdapterOfAnUnknownTypeShouldLeaveNoDigest() throws Exception {
         assertNull(digest(crm("type: fake\n      namespace: crm\n")));
-        assertNull(digests(read(DOCUMENT)).of("voyages.none").get(), "nor an unknown flow");
+        assertNull(digests(read(DOCUMENT)).of("voyages.none").forNewRun(), "nor an unknown flow");
     }
 
     @Test
@@ -464,12 +497,12 @@ class FlowDigestsTest {
         Capability capability = capability(spec);
         StepHandlerRegistry handlers = new StepHandlerRegistry();
         Mockito.when(capability.getStepHandlerRegistry()).thenReturn(handlers);
-        Supplier<String> digest = new FlowDigests(capability, spec).of(REF);
+        FlowDigests.FlowDigest digest = new FlowDigests(capability, spec).of(REF);
         handlers.register("elsewhere", context -> null);
-        assertNotNull(digest.get());
+        assertNotNull(digest.forNewRun());
         // That of the flow it calls too, and registered once the capability is built
         handlers.register("send", context -> null);
-        assertNull(digest.get());
+        assertNull(digest.forNewRun());
     }
 
     @Test
@@ -479,15 +512,15 @@ class FlowDigestsTest {
         Mockito.when(one.getBindings()).thenReturn(Map.of("CRM_TOKEN", "secret-one"));
         Capability two = capability(spec);
         Mockito.when(two.getBindings()).thenReturn(Map.of("CRM_TOKEN", "secret-two"));
-        assertEquals(new FlowDigests(one, spec).of(REF).get(),
-                new FlowDigests(two, spec).of(REF).get());
+        assertEquals(new FlowDigests(one, spec).of(REF).forNewRun(),
+                new FlowDigests(two, spec).of(REF).forNewRun());
     }
 
     @Test
     void theDigestShouldNameItsFormatAndNothingOfTheDocument() throws Exception {
         String digest = digest(DOCUMENT);
         assertTrue(digest.matches("1:[0-9a-f]{64}"), digest);
-        assertNotEquals(digest, digests(read(DOCUMENT)).of("voyages.forget").get());
+        assertNotEquals(digest, digests(read(DOCUMENT)).of("voyages.forget").forNewRun());
     }
 
     // What the tests read
@@ -519,7 +552,7 @@ class FlowDigestsTest {
     }
 
     private String digest(IkanosSpec spec) {
-        return digests(spec).of(REF).get();
+        return digests(spec).of(REF).forNewRun();
     }
 
     private FlowDigests digests(IkanosSpec spec) {
@@ -529,7 +562,7 @@ class FlowDigestsTest {
     /** The digest once the engine expanded the document. */
     private String loaded(String document) throws Exception {
         Capability capability = new Capability(read(document), folder.toString());
-        return new FlowDigests(capability, capability.getSpec()).of(REF).get();
+        return new FlowDigests(capability, capability.getSpec()).of(REF).forNewRun();
     }
 
     private Capability capability(IkanosSpec spec) {

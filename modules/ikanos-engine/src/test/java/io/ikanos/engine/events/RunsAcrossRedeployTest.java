@@ -816,6 +816,19 @@ class RunsAcrossRedeployTest {
         assertEquals(List.of(), ran);
     }
 
+    /** As when a script it reads was edited since the process started. */
+    @Test
+    void aRunThatMayNotGoAsItsDigestSaysShouldHaveNoLabel() throws Exception {
+        Stores stores = open(Mode.LOCAL);
+        FlowTrigger edited = same(flow(false));
+        Mockito.when(edited.flowDigest()).thenReturn(null);
+        ExecutionId id = stranded(new Replica(stores, "v1", edited), "e1");
+
+        Replica next = new Replica(stores, "v2", same(flow(false)));
+        next.executions.resume();
+        assertEquals(ExecutionStatus.FAILED, next.status(id));
+    }
+
     // What the tests run
 
     private static FlowTrigger same(FlowTrigger trigger) {
@@ -824,6 +837,7 @@ class RunsAcrossRedeployTest {
 
     private static FlowTrigger digest(FlowTrigger trigger, String digest) {
         Mockito.when(trigger.flowDigest()).thenReturn(digest);
+        Mockito.when(trigger.comparedFlowDigest()).thenReturn(digest);
         return trigger;
     }
 

@@ -636,7 +636,7 @@ final class TriggeredExecutions {
     private boolean isUnchanged(ExecutionRecord run) {
         String started = run.labels().get(FLOW_DIGEST);
         FlowTrigger trigger = triggers.get(run.labels().get(TRIGGER));
-        return started != null && trigger != null && started.equals(trigger.flowDigest());
+        return started != null && trigger != null && started.equals(trigger.comparedFlowDigest());
     }
 
     /**
@@ -656,7 +656,7 @@ final class TriggeredExecutions {
             return runs;
         }
         for (FlowTrigger trigger : triggers.values()) {
-            String flow = trigger.flowDigest();
+            String flow = trigger.comparedFlowDigest();
             if (flow != null) {
                 runs.addAll(runner.listUnowned(narrow.apply(UnleasedQuery.of(status, FLOW_DIGEST)
                         .labelled(flow).ofOtherSpecs(spec)), RESUME_LIMIT));
