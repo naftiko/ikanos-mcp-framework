@@ -27,6 +27,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +47,8 @@ import io.ikanos.engine.util.ConversionFormat;
 import io.ikanos.engine.util.Converter;
 import io.ikanos.engine.util.SafePathResolver;
 import io.ikanos.spec.IkanosSpec;
+import io.ikanos.spec.OutputParameterSerializer;
+import io.ikanos.spec.OutputParameterSpec;
 import io.ikanos.spec.aggregates.AggregateFlowSpec;
 import io.ikanos.spec.aggregates.AggregateSpec;
 import io.ikanos.spec.consumes.ClientSpec;
@@ -68,8 +71,11 @@ import io.ikanos.spec.util.IkanosMappers;
 import io.ikanos.spec.util.NestedSteps;
 import io.ikanos.spec.util.OperationStepSpec;
 import io.ikanos.validation.QualifiedName;
+import tools.jackson.core.JsonGenerator;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.SerializationContext;
+import tools.jackson.databind.annotation.JsonSerialize;
 import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
@@ -111,11 +117,61 @@ final class FlowDigests {
     static final String FORMAT = "1";
 
     private static final Logger LOGGER = Logger.getLogger(FlowDigests.class.getName());
-    private static final ObjectMapper MAPPER = IkanosMappers.json();
+    private static final ObjectMapper MAPPER = IkanosMappers.jsonBuilder()
+            .addMixIn(OutputParameterSpec.class, WholeOutput.class).build();
     private static final String DESCRIPTION = "description";
 
     /** How long the files a flow reads are not read again to compare the runs of others. */
     private static final Duration COMPARED_FOR = Duration.ofSeconds(1);
+
+    /** Has an output parameter written with what its own serializer leaves out. */
+    @JsonSerialize(using = WholeOutputSerializer.class)
+    private interface WholeOutput {
+    }
+
+    /**
+     * Adds the {@code mapping} and the {@code value} of each named output that declares a
+     * mapping: the serializer of the document writes one or the other under the same key.
+     */
+    static final class WholeOutputSerializer extends OutputParameterSerializer {
+
+        @Override
+        public void serialize(OutputParameterSpec output, JsonGenerator gen,
+                SerializationContext context) {
+            Map<String, String> sources = new LinkedHashMap<>();
+            collect("", output, sources);
+            if (sources.isEmpty()) {
+                super.serialize(output, gen, context);
+                return;
+            }
+            gen.writeStartObject();
+            gen.writeName("output");
+            super.serialize(output, gen, context);
+            gen.writeName("sources");
+            gen.writeStartObject();
+            sources.forEach(gen::writeStringProperty);
+            gen.writeEndObject();
+            gen.writeEndObject();
+        }
+
+        private static void collect(String path, OutputParameterSpec output,
+                Map<String, String> sources) {
+            if (output == null) {
+                return;
+            }
+            if (output.getName() != null && output.getMapping() != null
+                    && !output.isMappingFromValue()) {
+                sources.put(path + " mapping", output.getMapping());
+                if (output.getValue() != null) {
+                    sources.put(path + " value", output.getValue());
+                }
+            }
+            collect(path + "/items", output.getItems(), sources);
+            collect(path + "/values", output.getValues(), sources);
+            output.getProperties().forEach(property -> collect(
+                    path + "/properties/" + property.getName(), property, sources));
+        }
+    }
 
     /** Why the digest of a flow cannot tell what its runs depend on. */
     private static final class Unknown extends RuntimeException {

@@ -334,6 +334,22 @@ class FlowDigestsTest {
         assertNotEquals(before, digest(document));
     }
 
+    /** The schema refuses some of these, but the engine runs each in its own way. */
+    @Test
+    void theMappingAndTheValueOfAnOutputShouldEachChangeTheDigest() throws Exception {
+        List<String> outputs = List.of("mapping: status", "value: status",
+                "mapping: $.status, value: open", "mapping: $.status, value: closed");
+        for (String nested : List.of("%s", "properties: { s: { type: string, %s } }")) {
+            Set<String> digests = new HashSet<>();
+            for (String output : outputs) {
+                digests.add(digest(edit("get-ship: { method: GET }",
+                        "get-ship: { method: GET, outputParameters: [{ name: s, type: string, "
+                                + nested.replace("%s", output) + " }] }")));
+            }
+            assertEquals(4, digests.size(), nested);
+        }
+    }
+
     /** A template writes {@code 1.0} and {@code 1} as they are, and a text is no number. */
     @Test
     void aNumberWrittenAnotherWayShouldChangeTheDigest() throws Exception {
