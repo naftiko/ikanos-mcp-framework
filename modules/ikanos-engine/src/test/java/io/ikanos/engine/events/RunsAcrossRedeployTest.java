@@ -849,6 +849,23 @@ class RunsAcrossRedeployTest {
         assertEquals(ExecutionStatus.FAILED, next.status(id));
     }
 
+    /** The runs to start and those that hold their lane are told apart by the same answer. */
+    @Test
+    void aScriptThatIsBackDuringASweepShouldNotRunALaneOutOfOrder() throws Exception {
+        Stores stores = shared();
+        stranded(new Replica(stores, "v1", same(ordered())), "e1");
+        FlowTrigger edited = same(ordered());
+        Mockito.when(edited.comparedFlowDigest()).thenReturn(null, "1:a");
+        Replica next = new Replica(stores, "v2", edited);
+        stranded(next, "e2");
+
+        next.executions.resume();
+        assertEquals(List.of(), ran, "the lane waits for its first run");
+        next.executions.resume();
+        await(() -> ran.size() == 2, "the lane goes on");
+        assertEquals(List.of("v2 e1", "v2 e2"), ran);
+    }
+
     /** On a store of one process, nothing looks at such a run again before the next start. */
     @Test
     void aScriptEditedWhileTheProcessStartsShouldNotLeaveARunBehind() throws Exception {

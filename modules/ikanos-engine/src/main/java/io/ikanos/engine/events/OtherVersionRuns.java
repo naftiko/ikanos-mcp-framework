@@ -164,7 +164,8 @@ final class OtherVersionRuns {
         return isOther(run, unchanged);
     }
 
-    private boolean isOther(ExecutionRecord run, Predicate<ExecutionRecord> same) {
+    /** As {@link #isOther(ExecutionRecord)}, by the answer a whole {@code resume} goes by. */
+    boolean isOther(ExecutionRecord run, Predicate<ExecutionRecord> same) {
         return !run.specDigest().equals(runner.specDigest()) && !same.test(run);
     }
 
@@ -346,6 +347,7 @@ final class OtherVersionRuns {
         runner.listUnowned(UnleasedQuery.of(ExecutionStatus.RUNNING, TriggeredExecutions.LANE)
                 .labelled(label), TriggeredExecutions.LANE_SCAN + 1)
                 .forEach(run -> unowned.add(run.executionId()));
+        Predicate<ExecutionRecord> other = run -> isOther(run, swept);
         Lane lane = lanes.computeIfAbsent(label, l -> new Lane());
         lane.turn = turn;
         Deque<ExecutionId> due = new ArrayDeque<>();
@@ -356,11 +358,11 @@ final class OtherVersionRuns {
                 .filter(run -> !unowned.contains(run.executionId())).toList();
         ExecutionRecord head = runs.get(0);
         boolean movedOn = lane.head != null && !lane.head.equals(head.executionId());
-        lane.head = isOther(head) ? head.executionId() : null;
-        if (movedOn || owned.stream().anyMatch(this::isOther)) {
+        lane.head = other.test(head) ? head.executionId() : null;
+        if (movedOn || owned.stream().anyMatch(other)) {
             lane.since = null;
         }
-        if (!owned.isEmpty() || !isOther(head)) {
+        if (!owned.isEmpty() || !other.test(head)) {
             if (lane.since != null && !isOver(lane.since, now)) {
                 lane.since = null;
             }
@@ -370,8 +372,7 @@ final class OtherVersionRuns {
             lane.since = now;
         }
         if (isOver(lane.since, now)) {
-            runs.stream().takeWhile(this::isOther)
-                    .forEach(run -> due.add(run.executionId()));
+            runs.stream().takeWhile(other).forEach(run -> due.add(run.executionId()));
         }
         return due;
     }

@@ -765,11 +765,12 @@ final class TriggeredExecutions {
             return 0;
         }
         UnaryOperator<String> digests = comparedDigestsNow();
-        otherVersions.sweep(run -> isUnchanged(run, digests));
+        Predicate<ExecutionRecord> same = run -> isUnchanged(run, digests);
+        otherVersions.sweep(same);
         List<ExecutionRecord> unfinished = listRunnable(ExecutionStatus.RUNNING,
                 UnaryOperator.identity(), digests);
         if (runner.isShared()) {
-            unfinished = freeLanes(unfinished);
+            unfinished = freeLanes(unfinished, same);
         }
         int resumed = wakeArrived(digests);
         for (ExecutionRecord record : unfinished) {
@@ -801,13 +802,16 @@ final class TriggeredExecutions {
      * {@value #LANE_SCAN} and one more looked at: those a replica runs first), up to the lane's
      * first execution of a changed flow, which has to end before those behind it. A lane one of
      * whose executions another replica runs is left to it, with the executions waiting there.
+     *
+     * @param same whether an execution is one of a flow that did not change
      */
-    private List<ExecutionRecord> freeLanes(List<ExecutionRecord> unowned) {
+    private List<ExecutionRecord> freeLanes(List<ExecutionRecord> unowned,
+            Predicate<ExecutionRecord> same) {
         Map<String, Predicate<ExecutionRecord>> free = new java.util.HashMap<>();
         List<ExecutionRecord> runnable = new ArrayList<>();
         for (ExecutionRecord record : unowned) {
             String lane = record.labels().get(LANE);
-            if (lane == null || free.computeIfAbsent(lane, this::freeIn).test(record)) {
+            if (lane == null || free.computeIfAbsent(lane, l -> freeIn(l, same)).test(record)) {
                 runnable.add(record);
             }
         }
@@ -815,7 +819,7 @@ final class TriggeredExecutions {
     }
 
     /** Which executions of a lane this replica may run now, all of them unowned. */
-    private Predicate<ExecutionRecord> freeIn(String lane) {
+    private Predicate<ExecutionRecord> freeIn(String lane, Predicate<ExecutionRecord> same) {
         UnleasedQuery query = UnleasedQuery.of(ExecutionStatus.RUNNING, LANE).labelled(lane);
         List<ExecutionRecord> all = runner.listLabelled(ExecutionStatus.RUNNING, LANE, lane,
                 null, LANE_SCAN + 1);
@@ -824,18 +828,18 @@ final class TriggeredExecutions {
         if (!all.stream().allMatch(each -> ids.contains(each.executionId()))) {
             return each -> false;
         }
-        ExecutionRecord other = firstOther(query.ofOtherSpecs(runner.specDigest()));
+        ExecutionRecord other = firstOther(query.ofOtherSpecs(runner.specDigest()), same);
         return each -> other == null || ExecutionIndex.OLDEST_FIRST.compare(each, other) < 0;
     }
 
     /** The oldest of the executions listed whose flow changed, or {@code null}. */
-    private ExecutionRecord firstOther(UnleasedQuery query) {
+    private ExecutionRecord firstOther(UnleasedQuery query, Predicate<ExecutionRecord> same) {
         List<ExecutionRecord> page;
         ExecutionRecord last = null;
         do {
             page = runner.listUnowned(query.following(last), LANE_SCAN);
             for (ExecutionRecord run : page) {
-                if (otherVersions.isOther(run)) {
+                if (otherVersions.isOther(run, same)) {
                     return run;
                 }
                 last = run;
