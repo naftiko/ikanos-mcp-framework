@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
@@ -90,15 +91,16 @@ import tools.jackson.databind.node.ObjectNode;
  *       dependencies, schemas and contracts. Each run reads the scripts and the schemas again,
  *       and the default location and language of scripts, which the control port can change:
  *       while one is not what it was at the start, there is no digest.</li>
- *   <li>When it cannot tell, such as for a file that cannot be read, there is no digest, and a
- *       run of another version counts as one of a changed flow.</li>
+ *   <li>When it cannot tell, such as for a file that cannot be read at the start, there is no
+ *       digest, and a run of another version counts as one of a changed flow.</li>
  * </ul>
  *
  * <p>The values of binds and of environment variables are not in it, as they are not in the
  * digest of the capability: another secret, or another URL, under the same name is no change of
  * the flow. It does not depend on the process, nor on the format of the document. Nor does the
- * order of its keys count, but for the parameters that are kept in the order they are written in;
- * a file counts byte by byte.</p>
+ * order of its keys count, but for the parameters that are kept in the order they are written in,
+ * and for resources that declare an operation of the same name, of which the first is called; a
+ * file counts byte by byte.</p>
  */
 final class FlowDigests {
 
@@ -493,8 +495,14 @@ final class FlowDigests {
     }
 
     private static void readBy(HttpClientSpec client, Read read) {
+        Map<String, String> resources = new HashMap<>();
         for (HttpClientResourceSpec resource : client.getResources().values()) {
             for (HttpClientOperationSpec operation : resource.getOperations().values()) {
+                String first = resources.putIfAbsent(operation.getName(), resource.getName());
+                if (first != null) {
+                    // A call takes the first operation of that name, so here the order counts
+                    read.digests().put("first " + operation.getName(), first);
+                }
                 String name = resource.getName() + " " + operation.getName();
                 if (!operation.getContractInputs().isEmpty()) {
                     // Of an OpenAPI contract: checked for each request, and not serialized

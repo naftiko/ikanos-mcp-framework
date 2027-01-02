@@ -246,6 +246,20 @@ class FlowDigestsTest {
         assertEquals(digest(DOCUMENT), digest(edit(from, to)), what);
     }
 
+    /** A call takes the first operation of a name, in the order the resources are written in. */
+    @Test
+    void theOrderOfResourcesWithTheSameOperationShouldChangeTheDigest() throws Exception {
+        String ships = """
+                    ships:
+                      path: /ships
+                      operations: { get-ship: { method: GET } }
+            """;
+        String boats = ships.replace("ships", "boats");
+        assertNotEquals(digest(edit(ships, ships + boats)), digest(edit(ships, boats + ships)));
+        String other = boats.replace("get-ship", "get-boat");
+        assertEquals(digest(edit(ships, ships + other)), digest(edit(ships, other + ships)));
+    }
+
     @Test
     void theFormatOfTheDocumentShouldNotChangeTheDigest() throws Exception {
         IkanosSpec spec = read(DOCUMENT);
