@@ -829,6 +829,20 @@ class RunsAcrossRedeployTest {
         assertEquals(ExecutionStatus.FAILED, next.status(id));
     }
 
+    /** On a store of one process, nothing looks at such a run again before the next start. */
+    @Test
+    void aScriptEditedWhileTheProcessStartsShouldNotLeaveARunBehind() throws Exception {
+        Stores stores = open(Mode.LOCAL);
+        ExecutionId id = stranded(new Replica(stores, "v1", same(flow(false))), "e1");
+
+        FlowTrigger edited = same(flow(false));
+        Mockito.when(edited.comparedFlowDigest()).thenReturn("1:a", (String) null);
+        Replica next = new Replica(stores, "v2", edited);
+        next.executions.resume();
+
+        await(() -> next.status(id) == ExecutionStatus.COMPLETED, "the run goes on");
+    }
+
     // What the tests run
 
     private static FlowTrigger same(FlowTrigger trigger) {

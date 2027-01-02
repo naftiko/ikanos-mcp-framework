@@ -440,6 +440,24 @@ class FlowDigestsTest {
         assertNull(digest(document));
     }
 
+    /** Its adapter reads it once too, but after the digest was computed. */
+    @Test
+    void aContractEditedBeforeItsAdapterReadItShouldLeaveNoDigest() throws Exception {
+        IkanosSpec spec = read(crm("type: graphql\n      namespace: crm\n"
+                + "      endpoint: \"https://crm.example\"\n      schema: contract\n"));
+        Files.writeString(folder.resolve("contract"), "one");
+        FlowDigests.FlowDigest early = digests(spec).of(REF);
+        FlowDigests.FlowDigest started = digests(spec).of(REF);
+        String digest = started.forNewRun();
+        assertNotNull(digest);
+
+        Files.writeString(folder.resolve("contract"), "two");
+
+        assertNull(early.forNewRun());
+        assertNull(early.forOtherRuns());
+        assertEquals(digest, started.forNewRun(), "the adapter goes on with what it read");
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"avro", "protobuf"})
     void theSchemaOfAnAnswerShouldChangeTheDigest(String format) throws Exception {
@@ -454,6 +472,27 @@ class FlowDigestsTest {
         assertNotEquals(before, digest(document));
         Files.delete(schema);
         assertNull(digest(document));
+    }
+
+    /** The schema refuses such names, but a digest must not mix up two operations. */
+    @ParameterizedTest
+    @ValueSource(strings = {"first", "second"})
+    void theSchemasOfOperationsWithSpacesInTheirNamesShouldBeToldApart(String edited)
+            throws Exception {
+        String operation = "{ method: GET, outputRawFormat: avro, outputSchema: \""
+                + folder.toString().replace('\\', '/') + "/%s\" }";
+        for (String file : List.of("first", "second")) {
+            Files.writeString(folder.resolve(file), "one");
+        }
+        String document = edit("operations: { get-ship: { method: GET } }",
+                "operations: { get-ship: { method: GET }, get one: "
+                        + operation.replace("%s", "first") + " }\n        ships get:\n"
+                        + "          path: /get\n          operations: { one: "
+                        + operation.replace("%s", "second") + " }");
+        String before = digest(document);
+        assertNotNull(before);
+        Files.writeString(folder.resolve(edited), "two");
+        assertNotEquals(before, digest(document));
     }
 
     /** They are checked for each request, and neither serialized nor in the capability's digest. */

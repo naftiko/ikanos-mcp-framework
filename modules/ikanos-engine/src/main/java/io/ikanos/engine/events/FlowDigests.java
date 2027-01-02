@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -227,9 +228,22 @@ final class FlowDigests {
             digests.put(name, digest);
             again.add(new Again(digest, value));
         }
+
+        /** As {@link #again}, for what no run reads: the first answer after the start is kept. */
+        void once(String name, Supplier<String> value) {
+            String digest = value.get();
+            digests.put(name, digest);
+            AtomicReference<String> kept = new AtomicReference<>();
+            again.add(new Again(digest, () -> {
+                if (kept.get() == null) {
+                    kept.compareAndSet(null, value.get());
+                }
+                return kept.get();
+            }));
+        }
     }
 
-    /** Something each run reads again, and what it was at the start. */
+    /** Something read again after the start, and what it was then. */
     private record Again(String start, Supplier<String> value) {
 
         /** @param unreadable what to answer when it cannot be read */
@@ -296,8 +310,8 @@ final class FlowDigests {
             }
             if (!told.getAndSet(true)) {
                 tell(ref, handled ? "a handler replaces one of its steps"
-                        : "a script or a schema it reads, or the default location or language of"
-                                + " its scripts, changed since the start or cannot be read");
+                        : "a script, a schema or a contract it reads, or the default location or"
+                                + " language of its scripts, changed since the start or cannot be read");
             }
             return null;
         }
@@ -587,7 +601,9 @@ final class FlowDigests {
                     // A call takes the first operation of that name, so here the order counts
                     read.digests().put("first " + operation.getName(), first);
                 }
-                String name = resource.getName() + " " + operation.getName();
+                // An array, so that no two pairs of names read the same
+                String name = MAPPER.createArrayNode().add(resource.getName())
+                        .add(operation.getName()).toString();
                 if (!operation.getContractInputs().isEmpty()) {
                     // Of an OpenAPI contract: checked for each request, and not serialized
                     read.digests().set("inputs " + name,
@@ -613,18 +629,24 @@ final class FlowDigests {
         throw new Unknown("the schema '" + file + "' cannot be read");
     }
 
-    /** Read at the start only, as its adapter does. */
+    /**
+     * Read once more, the first time the digest is asked for: the adapter reads it at the start
+     * only, but after this, so it may have read another one.
+     */
     private void contract(ContractClientSpec client, String field, String path, Read read) {
         if (path == null || path.isBlank()) {
             return;
         }
-        try {
-            read.digests().put(field + " " + path,
-                    sha256(ContractClientAdapter.readContract(capability, client, field, path)));
-        } catch (IllegalArgumentException e) {
-            throw new Unknown("the " + field + " of the consumed adapter '"
-                    + client.getNamespace() + "' cannot be read");
-        }
+        Supplier<String> content = () -> {
+            try {
+                return sha256(
+                        ContractClientAdapter.readContract(capability, client, field, path));
+            } catch (IllegalArgumentException e) {
+                throw new Unknown("the " + field + " of the consumed adapter '"
+                        + client.getNamespace() + "' cannot be read");
+            }
+        };
+        read.once(field + " " + path, content);
     }
 
     private static String sha256(byte[] bytes) {

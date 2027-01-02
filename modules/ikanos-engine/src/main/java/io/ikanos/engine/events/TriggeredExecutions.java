@@ -634,9 +634,27 @@ final class TriggeredExecutions {
 
     /** Whether this version has the flow of an execution as the one that started it had it. */
     private boolean isUnchanged(ExecutionRecord run) {
+        return isUnchanged(run, this::comparedDigest);
+    }
+
+    private static boolean isUnchanged(ExecutionRecord run, UnaryOperator<String> digests) {
         String started = run.labels().get(FLOW_DIGEST);
-        FlowTrigger trigger = triggers.get(run.labels().get(TRIGGER));
-        return started != null && trigger != null && started.equals(trigger.comparedFlowDigest());
+        return started != null && started.equals(digests.apply(run.labels().get(TRIGGER)));
+    }
+
+    private String comparedDigest(String flow) {
+        FlowTrigger trigger = triggers.get(flow);
+        return trigger == null ? null : trigger.comparedFlowDigest();
+    }
+
+    /**
+     * The digest of each flow as it is when first asked for: a script edited between two looks
+     * at the same run would else have it neither failed nor started again.
+     */
+    private UnaryOperator<String> comparedDigestsNow() {
+        Map<String, Optional<String>> known = new java.util.HashMap<>();
+        return flow -> known.computeIfAbsent(flow,
+                ref -> Optional.ofNullable(comparedDigest(ref))).orElse(null);
     }
 
     /**
@@ -645,9 +663,10 @@ final class TriggeredExecutions {
      * those of a changed flow, left where they are, never take their place.
      *
      * @param narrow what else is asked of them
+     * @param digests gives the digest that the runs of a flow are compared with
      */
     private List<ExecutionRecord> listRunnable(ExecutionStatus status,
-            UnaryOperator<UnleasedQuery> narrow) {
+            UnaryOperator<UnleasedQuery> narrow, UnaryOperator<String> digests) {
         String spec = runner.specDigest();
         List<ExecutionRecord> runs = new ArrayList<>(runner.listUnowned(narrow.apply(
                 UnleasedQuery.of(status, TRIGGER).ofSpec(spec)), RESUME_LIMIT));
@@ -655,8 +674,8 @@ final class TriggeredExecutions {
                 .ofOtherSpecs(spec)), 1).isEmpty()) {
             return runs;
         }
-        for (FlowTrigger trigger : triggers.values()) {
-            String flow = trigger.comparedFlowDigest();
+        for (String ref : triggers.keySet()) {
+            String flow = digests.apply(ref);
             if (flow != null) {
                 runs.addAll(runner.listUnowned(narrow.apply(UnleasedQuery.of(status, FLOW_DIGEST)
                         .labelled(flow).ofOtherSpecs(spec)), RESUME_LIMIT));
@@ -745,13 +764,14 @@ final class TriggeredExecutions {
         if (runner == null || draining.get()) {
             return 0;
         }
-        otherVersions.sweep();
+        UnaryOperator<String> digests = comparedDigestsNow();
+        otherVersions.sweep(run -> isUnchanged(run, digests));
         List<ExecutionRecord> unfinished = listRunnable(ExecutionStatus.RUNNING,
-                UnaryOperator.identity());
+                UnaryOperator.identity(), digests);
         if (runner.isShared()) {
             unfinished = freeLanes(unfinished);
         }
-        int resumed = wakeArrived();
+        int resumed = wakeArrived(digests);
         for (ExecutionRecord record : unfinished) {
             try {
                 if (restart(record)) {
@@ -1060,12 +1080,16 @@ final class TriggeredExecutions {
      * @return the number woken
      */
     int wakeArrived() {
+        return wakeArrived(comparedDigestsNow());
+    }
+
+    private int wakeArrived(UnaryOperator<String> digests) {
         if (runner == null || draining.get()) {
             return 0;
         }
         int woken = 0;
         for (ExecutionRecord parked : listRunnable(ExecutionStatus.SUSPENDED,
-                UnleasedQuery::havingUpdates)) {
+                UnleasedQuery::havingUpdates, digests)) {
             if (runner.hasPendingUpdates(parked.executionId()) && wake(parked.executionId())) {
                 woken++;
             }

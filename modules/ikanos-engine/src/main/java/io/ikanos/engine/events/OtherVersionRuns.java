@@ -159,16 +159,22 @@ final class OtherVersionRuns {
 
     /** Whether another version of the capability started a run, and its flow changed since. */
     boolean isOther(ExecutionRecord run) {
-        return !run.specDigest().equals(runner.specDigest()) && !unchanged.test(run);
+        return isOther(run, unchanged);
+    }
+
+    private boolean isOther(ExecutionRecord run, Predicate<ExecutionRecord> same) {
+        return !run.specDigest().equals(runner.specDigest()) && !same.test(run);
     }
 
     /**
      * Fails the runs of other versions that no process can go on with: every one on a store of
      * one process; on a shared store, those of the next page that were left alone long enough.
      *
+     * @param same whether the flow of a run is the same in this version, as the caller goes on
+     *        to decide which runs to start again
      * @return how many were failed
      */
-    synchronized int sweep() {
+    synchronized int sweep(Predicate<ExecutionRecord> same) {
         int failed = 0;
         RuntimeException first = null;
         for (Watch watch : watches) {
@@ -186,7 +192,7 @@ final class OtherVersionRuns {
                     if (stopping.getAsBoolean()) {
                         return failed;
                     }
-                    if (!isOther(run)) {
+                    if (!isOther(run, same)) {
                         // Resumed and woken with this version's
                         continue;
                     }
@@ -219,7 +225,7 @@ final class OtherVersionRuns {
      */
     void retry() {
         if (failing) {
-            sweep();
+            sweep(unchanged);
         }
     }
 
