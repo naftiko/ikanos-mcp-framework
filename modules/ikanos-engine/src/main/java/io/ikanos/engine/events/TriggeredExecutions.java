@@ -652,7 +652,7 @@ final class TriggeredExecutions {
      * at the same run would else have it neither failed nor started again.
      */
     private UnaryOperator<String> comparedDigestsNow() {
-        Map<String, Optional<String>> known = new java.util.HashMap<>();
+        Map<String, Optional<String>> known = new ConcurrentHashMap<>();
         return flow -> known.computeIfAbsent(flow,
                 ref -> Optional.ofNullable(comparedDigest(ref))).orElse(null);
     }

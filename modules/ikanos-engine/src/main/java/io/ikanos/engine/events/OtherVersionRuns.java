@@ -133,6 +133,8 @@ final class OtherVersionRuns {
     private volatile Consumer<ExecutionId> onEnded = run -> {
     };
     private volatile boolean failing;
+    /** What the last sweep went by, which its {@link #retry} goes by too. */
+    private Predicate<ExecutionRecord> swept;
 
     /**
      * @param stopping whether the process is stopping, which leaves the runs to the next one
@@ -175,6 +177,7 @@ final class OtherVersionRuns {
      * @return how many were failed
      */
     synchronized int sweep(Predicate<ExecutionRecord> same) {
+        swept = same;
         int failed = 0;
         RuntimeException first = null;
         for (Watch watch : watches) {
@@ -221,11 +224,12 @@ final class OtherVersionRuns {
 
     /**
      * Sweeps again when a run could not be failed last time. On a store of one process only the
-     * start sweeps, so such a run would hold its flow until the next one.
+     * start sweeps, so such a run would hold its flow until the next one. A run it took for one of
+     * a changed flow was not started again, so it still is one, whatever its files are now.
      */
-    void retry() {
+    synchronized void retry() {
         if (failing) {
-            sweep(unchanged);
+            sweep(swept);
         }
     }
 

@@ -566,6 +566,26 @@ class RunsAcrossRedeployTest {
                 Mockito.any());
     }
 
+    /** It was not started again, so nothing else would end it. */
+    @Test
+    void aRunThatCouldNotBeFailedShouldBeTriedAgainEvenIfItsScriptIsBack() throws Exception {
+        Stores stores = open(Mode.LOCAL);
+        ExecutionId id = stranded(new Replica(stores, "v1", same(flow(false))), "e1");
+        FlowTrigger edited = same(flow(false));
+        Mockito.when(edited.comparedFlowDigest()).thenReturn(null, "1:a");
+        Replica next = new Replica(stores, "v2", edited);
+        DeadLetters broken = Mockito.spy(next.letters);
+        Mockito.doThrow(new IllegalStateException("the store is down")).doCallRealMethod()
+                .when(broken).ofRun(Mockito.any(), Mockito.any(), Mockito.any());
+        TriggeredExecutions executions = new TriggeredExecutions(next.runner, clock,
+                Map.of(REF, next.trigger), Map.of(), broken, new Idle());
+        executions.resume();
+        assertEquals(ExecutionStatus.RUNNING, next.status(id));
+
+        executions.retryOtherVersions();
+        assertEquals(ExecutionStatus.FAILED, next.status(id));
+    }
+
     @Test
     void theRunsLeftInALaneShouldAllFailAfterTheSameHour() throws Exception {
         Stores stores = shared();
