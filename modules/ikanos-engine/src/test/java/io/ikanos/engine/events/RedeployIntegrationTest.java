@@ -28,6 +28,7 @@ import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
 import java.util.function.BooleanSupplier;
+import java.util.function.UnaryOperator;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -60,6 +61,17 @@ class RedeployIntegrationTest {
                               timeoutMs: 86400000
                 """;
 
+    private static final String ANOTHER_FLOW = """
+                    yearly-close:
+                      description: Another flow of the same aggregate
+                      on: { schedule: { everyMs: 86400000 } }
+                      steps:
+                        - name: report
+                          type: emit
+                          event: finance.month-closed
+                          with: { day: year }
+            """;
+
     @TempDir
     Path folder;
 
@@ -86,6 +98,11 @@ class RedeployIntegrationTest {
     }
 
     private void start(String await) throws Exception {
+        start(await, yaml -> yaml);
+    }
+
+    /** @param edit what the new version changes in the document */
+    private void start(String await, UnaryOperator<String> edit) throws Exception {
         String yaml = """
                 ikanos: "%s"
                 info:
@@ -130,7 +147,8 @@ class RedeployIntegrationTest {
                         sealingKey: "%s"
                 """.formatted(VersionHelper.getSchemaVersion(), await, controlPort,
                 folder.resolve("store").toString().replace('\\', '/'), SEALING_KEY);
-        capability = new Capability(IkanosMappers.yaml().readValue(yaml, IkanosSpec.class));
+        capability = new Capability(IkanosMappers.yaml().readValue(edit.apply(yaml),
+                IkanosSpec.class));
         capability.start();
     }
 
@@ -195,6 +213,48 @@ class RedeployIntegrationTest {
         control("POST", letter, 202);
         await(() -> closed() == 2, "the replay runs");
         control("GET", letter, 404);
+    }
+
+    /** Parks a run on a wait that is over by the time the next version starts. */
+    private void parkOnAWaitThatIsOver(String await) throws Exception {
+        start(await);
+        // Left for the next version to fire
+        capability.getEvents().timers().stop();
+        control("POST", "/events/schedules/" + FLOW + "/run", 202);
+        await(() -> openWaits() == 1, "the run parks");
+        capability.stop();
+        capability = null;
+    }
+
+    @Test
+    void runShouldGoOnWhenTheNewVersionLeavesItsFlowAsItIs() throws Exception {
+        String over = AWAIT.replace("86400000", "1\n              onTimeout: continue");
+        parkOnAWaitThatIsOver(over);
+
+        start(over, yaml -> yaml
+                .replace("title: Finance\n  description: Closes the month on a schedule",
+                        "title: Finance, second edition\n  description: Closes the year too")
+                .replace("          description: Closes the month\n",
+                        "          description: Closes the month, and says so\n")
+                .replace("      flows:\n", "      flows:\n" + ANOTHER_FLOW));
+
+        await(() -> closed() == 1, "the run goes on from its wait");
+        assertEquals(0, control("GET", "/events/dead-letters", 200).path("deadLetters").size());
+        control("POST", "/events/schedules/" + FLOW + "/run", 202);
+    }
+
+    @Test
+    void runShouldFailWhenTheNewVersionChangesAStepItHasNotReached() throws Exception {
+        String over = AWAIT.replace("86400000", "1\n              onTimeout: continue");
+        parkOnAWaitThatIsOver(over);
+
+        start(over, yaml -> yaml.replace("with: { day: \"{{day}}\" }",
+                "with: { day: \"the {{day}}\" }"));
+
+        JsonNode letters = control("GET", "/events/dead-letters", 200).path("deadLetters");
+        assertEquals(1, letters.size(), letters.toString());
+        assertEquals("spec-changed", letters.get(0).path("failure").path("class").asString());
+        assertEquals(0, closed());
     }
 
     /** As when the process stopped between failing a run and ending its wait. */

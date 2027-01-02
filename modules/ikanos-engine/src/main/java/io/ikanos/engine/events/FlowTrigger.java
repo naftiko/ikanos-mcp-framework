@@ -50,6 +50,7 @@ final class FlowTrigger {
     private final long evaluationLimit;
     /** How long a schedule keeps the key of a scheduled time, or {@code null} for events. */
     private final Duration scheduleKeyTtl;
+    private volatile FlowDigests.FlowDigest flowDigest = FlowDigests.FlowDigest.NONE;
 
     FlowTrigger(AggregateFlow flow, FlowTriggerSpec spec, long evaluationLimit) {
         this.flow = Objects.requireNonNull(flow, "flow");
@@ -73,6 +74,24 @@ final class FlowTrigger {
 
     AggregateFlow flow() {
         return flow;
+    }
+
+    /** Sets what gives the digest of the flow ({@link FlowDigests#of}). */
+    void useFlowDigest(FlowDigests.FlowDigest digest) {
+        this.flowDigest = digest;
+    }
+
+    /** The digest a run that starts now is labelled with, or {@code null} when it has none. */
+    String flowDigest() {
+        return flowDigest.forNewRun();
+    }
+
+    /**
+     * The digest that the run of another version of the capability must have for this one to go
+     * on with it, or {@code null} when it goes on with none.
+     */
+    String comparedFlowDigest() {
+        return flowDigest.forOtherRuns();
     }
 
     FlowTriggerSpec spec() {
