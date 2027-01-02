@@ -77,6 +77,7 @@ import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.SerializationContext;
 import tools.jackson.databind.annotation.JsonSerialize;
 import tools.jackson.databind.node.ArrayNode;
+import tools.jackson.databind.node.JsonNodeFactory;
 import tools.jackson.databind.node.ObjectNode;
 
 /**
@@ -469,8 +470,9 @@ final class FlowDigests {
     }
 
     /**
-     * The tree with each number as its text: the canonical form takes {@code 1} and {@code 1.0}
-     * for the same, but a template writes them as they are.
+     * The tree with each number as its text, marked so that it is not taken for a text with the
+     * same digits: the canonical form takes {@code 1} and {@code 1.0} for the same, but a
+     * template writes them as they are.
      */
     private static JsonNode asWritten(JsonNode node) {
         if (node.isObject()) {
@@ -484,8 +486,11 @@ final class FlowDigests {
             node.forEach(item -> copy.add(asWritten(item)));
             return copy;
         }
-        // Not as a plain text, which would be the same as a text with these digits
-        return node.isNumber() ? MAPPER.createObjectNode().put("number", node.asString()) : node;
+        if (node.isNumber() || node.isString()) {
+            return JsonNodeFactory.instance.stringNode(
+                    (node.isNumber() ? "number:" : "text:") + node.asString());
+        }
+        return node;
     }
 
     private static void collectText(JsonNode node, StringBuilder text) {

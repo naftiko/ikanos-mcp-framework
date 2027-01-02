@@ -297,7 +297,7 @@ class FlowDigestsTest {
                             - { name: a, type: emit, event: voyages.done, with: { b: 1, a: x } }
                   exposes: []
                 """;
-        assertEquals("1:35d3cd85cf1a1e7733121a993e61154e5a2a42bc7950294547cf6d8ca1f6ba73",
+        assertEquals("1:7e525100a84a2ae689eea7e0098a5c4bbfda909171988157e2f82c0ee7fa7b81",
                 digest(plain));
     }
 
@@ -355,10 +355,11 @@ class FlowDigestsTest {
     void aNumberWrittenAnotherWayShouldChangeTheDigest() throws Exception {
         String from = "with: { imo: \"{{imo}}\" }";
         Set<String> digests = new HashSet<>();
-        for (String version : List.of("1", "1.0", "\"1\"", "\"1.0\"")) {
+        for (String version : List.of("1", "1.0", "\"1\"", "\"1.0\"",
+                "{ number: \"1\" }", "\"number:1\"")) {
             digests.add(digest(edit(from, "with: { imo: \"{{imo}}\", v: " + version + " }")));
         }
-        assertEquals(4, digests.size());
+        assertEquals(6, digests.size());
     }
 
     /** A run would be labelled with what the process read at its start, and run another script. */
